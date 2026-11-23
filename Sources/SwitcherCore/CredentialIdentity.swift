@@ -3,6 +3,11 @@ import Foundation
 import SwitcherPlatform
 #endif
 
+struct RendererAccountPrincipal: Equatable, Sendable {
+    let userID: String
+    let accountID: String
+}
+
 // Identity metadata labels a local login; Codex still authenticates with the service.
 public struct CredentialIdentity: CodexIdentityReading {
     public init() {}
@@ -39,19 +44,74 @@ public struct CredentialIdentity: CodexIdentityReading {
         }
     }
 
+    /// Desktop scopes renderer state by the authenticated user and workspace, not email.
+    /// Prefer the access-token principal used by Desktop; older credentials may provide
+    /// the same complete principal in their ID token. Never guess a user ID from email.
+    static func rendererAccountPrincipal(_ data: Data) throws -> RendererAccountPrincipal? {
+        do {
+            let credential = try JSONDecoder().decode(RendererCredential.self, from: data)
+            guard let tokens = credential.tokens else { return nil }
+            let savedAccountID = try rendererIdentifier(tokens.account_id)
+            let accessClaims = try tokens.access_token.map { try decodeToken($0, as: RendererClaims.self) }
+            let access = try rendererIdentifiers(accessClaims)
+            if let savedAccountID, let accountID = access.accountID, savedAccountID != accountID {
+                throw CodexClientError.identityUnavailable
+            }
+            if let userID = access.userID, let accountID = access.accountID {
+                return RendererAccountPrincipal(userID: userID, accountID: accountID)
+            }
+
+            let idClaims = try tokens.id_token.map { try decodeToken($0, as: RendererClaims.self) }
+            let fallback = try rendererIdentifiers(idClaims)
+            if let savedAccountID, let accountID = fallback.accountID, savedAccountID != accountID {
+                throw CodexClientError.identityUnavailable
+            }
+            if let expected = access.accountID, let actual = fallback.accountID, expected != actual {
+                throw CodexClientError.identityUnavailable
+            }
+            if let expected = access.userID, let actual = fallback.userID, expected != actual {
+                throw CodexClientError.identityUnavailable
+            }
+            guard let userID = fallback.userID, let accountID = fallback.accountID else { return nil }
+            return RendererAccountPrincipal(userID: userID, accountID: accountID)
+        } catch {
+            // JWT decoder diagnostics can include credentials. Keep failures sanitized.
+            throw CodexClientError.identityUnavailable
+        }
+    }
+
+    private static func rendererIdentifier(_ value: String?) throws -> String? {
+        guard let value else { return nil }
+        guard !value.isEmpty, value == value.trimmingCharacters(in: .whitespacesAndNewlines) else {
+            throw CodexClientError.identityUnavailable
+        }
+        return value
+    }
+
+    private static func rendererIdentifiers(_ claims: RendererClaims?) throws -> (userID: String?, accountID: String?) {
+        // These priorities match Desktop's authenticated-principal parser.
+        let accountID = try rendererIdentifier(claims?.auth?.chatgpt_account_id ?? claims?.auth?.account_id)
+        let userID = try rendererIdentifier(claims?.auth?.user_id ?? claims?.auth?.chatgpt_user_id)
+        return (userID, accountID)
+    }
+
     private static func nonempty(_ value: String?) -> String? {
         guard let value, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         return value
     }
 
     private static func decodeClaims(_ token: String) throws -> Claims {
+        try decodeToken(token, as: Claims.self)
+    }
+
+    private static func decodeToken<T: Decodable>(_ token: String, as type: T.Type) throws -> T {
         let parts = token.split(separator: ".", omittingEmptySubsequences: false)
         guard parts.count == 3 else { throw CodexClientError.identityUnavailable }
         var payload = String(parts[1]).replacingOccurrences(of: "-", with: "+")
             .replacingOccurrences(of: "_", with: "/")
         payload += String(repeating: "=", count: (4 - payload.count % 4) % 4)
         guard let data = Data(base64Encoded: payload) else { throw CodexClientError.identityUnavailable }
-        return try JSONDecoder().decode(Claims.self, from: data)
+        return try JSONDecoder().decode(type, from: data)
     }
 
     private struct Credential: Decodable { let tokens: Tokens? }
@@ -68,4 +128,23 @@ public struct CredentialIdentity: CodexIdentityReading {
         }
     }
     private struct Auth: Decodable { let chatgpt_account_id: String? }
+
+    private struct RendererCredential: Decodable { let tokens: RendererTokens? }
+    private struct RendererTokens: Decodable {
+        let account_id: String?
+        let access_token: String?
+        let id_token: String?
+    }
+    private struct RendererClaims: Decodable {
+        let auth: RendererAuth?
+        enum CodingKeys: String, CodingKey {
+            case auth = "https://api.openai.com/auth"
+        }
+    }
+    private struct RendererAuth: Decodable {
+        let chatgpt_account_id: String?
+        let account_id: String?
+        let user_id: String?
+        let chatgpt_user_id: String?
+    }
 }

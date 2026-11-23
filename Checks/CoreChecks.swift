@@ -46,6 +46,7 @@ private struct FakeDesktop: DesktopControlling {
 
 private actor FakeStore: AccountStoring {
     func clearActiveCredential() {}
+    func prepareDesktopAccountHandoff() {}
     let recorder: Recorder
     let original: AccountProfile
     let target: AccountProfile

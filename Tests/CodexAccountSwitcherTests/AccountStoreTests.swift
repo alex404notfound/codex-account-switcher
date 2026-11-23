@@ -156,20 +156,23 @@ struct AccountStoreTests {
         #expect(try await fixture.store.loadRegistry().accounts.contains(profiles.target))
     }
 
-    @Test func switchingPreservesThreadHistoryAndSidebarFiles() async throws {
+    @Test func switchingPreservesThreadHistoryAndNativeAccountArchives() async throws {
         let fixture = try StoreFixture()
         defer { fixture.remove() }
         let profiles = try await prepareSwitchProfiles(fixture)
         let paths = [
             "sessions/2026/09/05/rollout.jsonl", "archived_sessions/rollout.jsonl",
             "state_5.sqlite", "state_5.sqlite-wal", "thread_history_1.sqlite",
-            "thread_history_1.sqlite-wal", "session_index.jsonl", ".codex-global-state.json",
+            "thread_history_1.sqlite-wal", "session_index.jsonl", ".codex-global-state.json.bak",
         ]
         for path in paths {
             let url = fixture.activeHome.appending(path: path)
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try Data("unchanged:\(path)".utf8).write(to: url)
         }
+        let nativeState = Data(#"{ "electron-account-renderer-state-v1":{"owner":"native-owner","inactive":{"other":{"atoms":{},"globals":{"local-projects":["other-project"]}}}},"local-projects":["current-project"],"unknown":true }"#.utf8)
+        let stateURL = fixture.activeHome.appending(path: ".codex-global-state.json")
+        try nativeState.write(to: stateURL)
         for target in [profiles.target, profiles.original] {
             try await SwitchService(
                 desktop: StoreTestDesktop(), store: fixture.store,
@@ -178,6 +181,7 @@ struct AccountStoreTests {
             for path in paths {
                 #expect(try Data(contentsOf: fixture.activeHome.appending(path: path)) == Data("unchanged:\(path)".utf8))
             }
+            #expect(try Data(contentsOf: stateURL) == nativeState)
         }
     }
 

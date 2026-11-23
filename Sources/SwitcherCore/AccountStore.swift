@@ -13,6 +13,7 @@ public protocol AccountStoring: Sendable {
     func clearActiveCredential() async throws
     func activeCodexHome() async -> URL
     func saveCurrentCredential() async throws
+    func prepareDesktopAccountHandoff() async throws
     func activateTargetCredential(id: UUID) async throws
     func restoreActiveCredential(id: UUID) async throws
     func commitActiveAccountID(_ id: UUID) async throws
@@ -326,6 +327,30 @@ public actor AccountStore: AccountStoring {
 
     public func activateTargetCredential(id: UUID) throws {
         try installCredential(id: id)
+    }
+
+    /// Called only after Desktop has exited and the outgoing login has been verified.
+    public func prepareDesktopAccountHandoff() throws {
+        let stateURL = activeHomeURL.appending(path: ".codex-global-state.json")
+        let backupURL = activeHomeURL.appending(path: ".codex-global-state.json.bak")
+        let source = fileManager.fileExists(atPath: stateURL.path) ? stateURL : backupURL
+        guard fileManager.fileExists(atPath: source.path) else { return }
+        let credentialURL = activeHomeURL.appending(path: "auth.json")
+        let credential = activeCredentialExists() ? try readChecked(credentialURL) : nil
+        if let updated = try DesktopAccountState.preparingHandoff(
+            state: readChecked(source), credential: credential
+        ) {
+            // The CLI can sign in independently. Do not label the outgoing Desktop state
+            // with a different login if auth.json changed after the switch preflight.
+            let current = try loadRegistry()
+            guard let activeID = current.activeAccountID,
+                  let profile = current.accounts.first(where: { $0.id == activeID }),
+                  let credential, let identity = try CredentialIdentity.decode(credential),
+                  identity.matches(profile) else {
+                throw AccountStoreError.activeCredentialMismatch
+            }
+            try secureAtomicWrite(updated, to: stateURL)
+        }
     }
 
     public func clearActiveCredential() throws {

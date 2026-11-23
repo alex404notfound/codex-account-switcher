@@ -241,6 +241,8 @@ public enum AccountStoreError: LocalizedError, Equatable, Sendable {
     case targetCredentialMissing
     case duplicateAccount
     case cannotRemoveActiveAccount
+    case desktopProjectStateInvalid
+    case desktopProjectOwnerUnavailable
 
     public var errorDescription: String? {
         switch self {
@@ -258,6 +260,10 @@ public enum AccountStoreError: LocalizedError, Equatable, Sendable {
             "This account is already saved. Select the existing account instead."
         case .cannotRemoveActiveAccount:
             "The active account cannot be removed."
+        case .desktopProjectStateInvalid:
+            "Codex Desktop's project state could not be read safely. The account has not changed. Open Codex Desktop with the current account and try again."
+        case .desktopProjectOwnerUnavailable:
+            "The owner of Codex Desktop's existing projects could not be identified. The account has not changed. Sign in to the account that owns these projects in Codex Desktop before switching."
         }
     }
 }

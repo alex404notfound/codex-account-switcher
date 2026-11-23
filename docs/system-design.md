@@ -16,6 +16,7 @@ Everything else exists to make that operation understandable and usable:
 - display weekly Usage and optional 5-hour Usage;
 - close and reopen Codex Desktop;
 - save the currently active credential before replacing it;
+- initialize Desktop's native project ownership marker when legacy state has none;
 - verify that the installed credential belongs to the selected account;
 - maintain a small amount of local metadata.
 
@@ -488,6 +489,8 @@ copy ~/.codex/auth.json
 
 If the active file is missing or unreadable, stop and show the error. Do not continue by assuming the stored snapshot is good enough.
 
+Before replacing credentials, initialize a missing native project ownership marker in `.codex-global-state.json` from the validated outgoing principal. Preserve existing native owner archives and every other state value; Desktop performs the project-state transition on restart. This narrowly scoped metadata initialization is the exception to leaving shared Desktop data untouched. A failure stops before credential activation. See [project ownership during account handoff](project-state-handoff.md) for the inspected Desktop contract, first-activation behavior, and compatibility limits.
+
 ### 12.6 Activate target
 
 ```text
@@ -680,6 +683,7 @@ The implementation assumes:
 - 5-hour Codex windows report exactly 300 minutes when available;
 - weekly Codex windows report a duration between six and eight days;
 - Codex Desktop reads the active `~/.codex` authentication state when launched.
+- compatible Desktop builds use `electron-account-renderer-state-v1` to select account-specific project and renderer state; see the [local implementation evidence](project-state-handoff.md).
 
 These assumptions should be checked against the Codex version used during implementation. The MVP does not add a compatibility adapter matrix. Unsupported versions fail with a direct message.
 

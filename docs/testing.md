@@ -123,6 +123,8 @@ Use both the fake store and the real `AccountStore` so call ordering, atomic cre
 
 `LocalSwitchIdentityTests` uses the production credential reader and real `AccountStore` in isolated directories. It checks A → B → A with two workspaces sharing an email, first activation, a changed original workspace, and malformed target credentials. The switch identity checks read the installed `auth.json` directly and never start app-server or depend on workspace routing discovery. Login and Usage requests continue to use app-server and expose their errors.
 
+Project-state handoff checks must also cover legacy global state without `electron-account-renderer-state-v1`. Initialize the marker from the outgoing credential's user/account principal after Desktop closes and before auth replacement; preserve existing native archives and all unrelated state. Verify failure stops before credential mutation, and that restored original credentials remain consistent with the newly initialized marker. See [the project-state handoff regression matrix](project-state-handoff.md) for hash, native-selector, first-activation, failure, and preservation cases. These checks do not claim automatic recovery of projects already mixed by earlier switches.
+
 ## 4. App-server fixture tests
 
 Create a fake JSON-RPC child process that returns:
@@ -232,7 +234,7 @@ launch-at-login state comes from macOS Service Management
 no account-rename UI or model operation
 ```
 
-History safety regression tests cover a graceful exit taking more than two seconds, timeout and cancellation, no credential mutation after a close-stage failure, byte preservation of history/index/WAL files through A → B → A, and selection of Desktop's runtime override. These checks do not prove recovery of an already damaged Codex history projection.
+History safety regression tests cover a graceful exit taking more than two seconds, timeout and cancellation, no credential mutation after a close-stage failure, byte preservation of history/index/WAL files through A → B → A, and selection of Desktop's runtime override. The project fix may add only the missing native ownership marker to global state; it must preserve existing ownership metadata, unrelated JSON values, and Desktop's `.bak` file. These checks do not prove recovery of an already damaged Codex history projection.
 
 ## 8. Release automation checks
 

@@ -2,6 +2,7 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <bcrypt.h>
 #include <sddl.h>
 #include <aclapi.h>
 #include <objbase.h>
@@ -15,6 +16,16 @@ static wchar_t *wide_path(const char *path) {
     if (!result) { SetLastError(ERROR_OUTOFMEMORY); return NULL; }
     if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, result, count)) { free(result); return NULL; }
     return result;
+}
+
+uint32_t switcher_sha256(const void *bytes, size_t count, uint8_t output[32]) {
+    if (count > MAXULONG) return ERROR_INVALID_PARAMETER;
+    BCRYPT_ALG_HANDLE algorithm = NULL;
+    NTSTATUS status = BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, NULL, 0);
+    if (status < 0) return (uint32_t)status;
+    status = BCryptHash(algorithm, NULL, 0, (PUCHAR)bytes, (ULONG)count, output, 32);
+    BCryptCloseAlgorithmProvider(algorithm, 0);
+    return status < 0 ? (uint32_t)status : 0;
 }
 
 static DWORD check_path(const wchar_t *path) {

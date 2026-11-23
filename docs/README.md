@@ -15,6 +15,7 @@ This directory defines the MVP for Codex Account Switcher.
 | [System design](system-design.md) | Components, storage, flows, interfaces, and failure behavior |
 | [Implementation plan](implementation-plan.md) | Concrete milestones and suggested source layout |
 | [Testing](testing.md) | Small, failure-oriented MVP test plan |
+| [Project-state handoff](project-state-handoff.md) | Native project ownership contract and account-switch regression cases |
 
 ## Product definition
 

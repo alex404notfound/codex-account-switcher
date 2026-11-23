@@ -155,6 +155,7 @@ private struct FakeDesktop: DesktopControlling {
 
 private actor FakeStore: AccountStoring {
     func clearActiveCredential() {}
+    func prepareDesktopAccountHandoff() {}
     let recorder: CallRecorder
     let failure: SwitchStage?
     let restoreFails: Bool

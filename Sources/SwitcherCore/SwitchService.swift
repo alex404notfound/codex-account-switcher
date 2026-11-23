@@ -68,6 +68,7 @@ public struct SwitchService: SwitchServicing {
             } else if await store.activeCredentialExists() {
                 throw AccountStoreError.activeCredentialMismatch
             }
+            try await store.prepareDesktopAccountHandoff()
         } catch {
             throw OperationError.stage(.saveCurrentCredential, error)
         }
