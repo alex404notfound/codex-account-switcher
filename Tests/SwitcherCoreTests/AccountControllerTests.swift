@@ -272,6 +272,38 @@ struct AccountControllerTests {
         #expect(fixture.model.visibleError != nil)
     }
 
+    @Test func sharedChatsUseTheActiveHomeAndDoNotChangeCredentials() async throws {
+        let fixture = try ControllerFixture()
+        defer { fixture.clean() }
+        try fixture.writeActiveCredential()
+        let bytes = try Data(contentsOf: fixture.active.appendingPathComponent("auth.json"))
+        await fixture.model.start()
+        let activeID = try #require(fixture.model.activeAccountID)
+        _ = try await fixture.model.listSharedLocalChats(archived: true, accountID: activeID)
+        let threadID = UUID()
+        _ = try await fixture.model.forkSharedLocalChat(threadID, accountID: activeID)
+        await fixture.model.waitForWeeklyUsageRefresh()
+        #expect(await fixture.client.chatHomes == [fixture.active, fixture.active])
+        #expect(await fixture.client.forkedThreadIDs == [threadID])
+        #expect(fixture.model.activeAccountID == activeID)
+        #expect(try Data(contentsOf: fixture.active.appendingPathComponent("auth.json")) == bytes)
+    }
+
+    @Test func sharedChatForkStopsWhenTheActiveCredentialHasChanged() async throws {
+        let fixture = try ControllerFixture()
+        defer { fixture.clean() }
+        try fixture.writeActiveCredential()
+        await fixture.model.start()
+        let activeID = try #require(fixture.model.activeAccountID)
+        try Data(#"{"tokens":{"account_id":"other-account"}}"#.utf8)
+            .write(to: fixture.active.appendingPathComponent("auth.json"))
+        await #expect(throws: LocalChatError.accountChanged) {
+            try await fixture.model.forkSharedLocalChat(UUID(), accountID: activeID)
+        }
+        await fixture.model.waitForWeeklyUsageRefresh()
+        #expect(await fixture.client.forkedThreadIDs.isEmpty)
+    }
+
     @Test func snapshotContainsPresentationButNoCredentialContents() async throws {
         let fixture = try ControllerFixture()
         defer { fixture.clean() }
@@ -311,7 +343,7 @@ private struct ControllerFixture {
     func clean() { try? FileManager.default.removeItem(at: root) }
 }
 
-private actor FixtureClient: AccountClient {
+private actor FixtureClient: AccountClient, LocalChatClient {
     private(set) var identityReads = 0
     private var usageFails = false
     private var resetExpiry: Date?
@@ -319,6 +351,17 @@ private actor FixtureClient: AccountClient {
     private var resetFails = false
     private var confirmsConsumption = true
     private(set) var consumeCalls = 0
+    private(set) var chatHomes: [URL] = []
+    private(set) var forkedThreadIDs: [UUID] = []
+    func listLocalChats(profileHome: URL, archived: Bool) async throws -> [LocalChat] {
+        chatHomes.append(profileHome)
+        return []
+    }
+    func forkLocalChat(profileHome: URL, threadID: UUID) async throws -> UUID {
+        chatHomes.append(profileHome)
+        forkedThreadIDs.append(threadID)
+        return UUID()
+    }
     func failReset() { resetFails = true }
     func doNotConfirmConsumption() { confirmsConsumption = false }
     func consumeResetCredit(profileHome: URL, creditID: String, idempotencyKey: String) async throws -> ResetCreditOutcome {

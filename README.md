@@ -231,6 +231,16 @@ No. Install the app, add each account through a normal browser sign-in, then cho
 
 Add each authorized account once. Finish or stop active Desktop tasks, then select the account in the app and confirm. Windows forcibly stops Desktop and its child processes, which interrupts running tasks and may lose unsaved state. macOS requests normal exit; complete any quit dialog. The app waits up to 30 seconds for exit, completes the handoff, verifies the selected account, and reopens Desktop. If closing fails, switching stops before the account changes. Independently started CLI sessions remain open.
 
+### Can I access the same local chats after switching accounts?
+
+On macOS, with at least two saved accounts and an active account, open **Shared Local Chats** from the switcher's menu. It lists the saved local Codex threads in the active `CODEX_HOME`, including archived chats, regardless of who created them. Search by title, project or folder and open a chat in Desktop.
+
+Newer versions of Codex can prevent resuming an original thread under a different account. For such chats, **Continue here** explicitly creates a native local fork under the active account. The original remains intact; subsequent messages in the fork are independent of the original. The switcher does not merge cloud history, synchronize chats to other devices, change creator identities, or override Desktop's account-filtered sidebar. A new message sent through Codex uses the active account and its ordinary service context.
+
+Desktop also caches titles of ChatGPT cloud-backed conversations, including Work chats in linked projects. These appear separately as **Cloud chats · cached titles** for saved accounts. Their original conversations belong to the owning cloud account, not a local Codex rollout. **Switch & Open** opens the original using the existing confirmed account-switch flow.
+
+To continue one cloud conversation under the active account, select it and click **Continue Here**. No copy/paste or account switch is needed. The switcher reads only that selected conversation through Desktop's first-party conversation-read endpoint using the original owner's verified saved login. It imports visible user/assistant messages from the current conversation branch in chronological order into one native local Codex thread under a separate local project such as **KiCad (local shared)**. The thread is shared between logins using this Codex home and appears under **Shared local copies**. Subsequent selections open that exact thread, retaining new local messages. Files, attachments, private instructions, tool state, and alternate branches are not included. The original cloud conversation is unchanged; importing never submits a model turn. Normal Codex processing applies when you send the next message. Cloud import depends on the owning account being authorized and ChatGPT returning the selected history through its conversation endpoint. Account denials and HTML/network block pages are distinguished; the importer never creates an empty local copy or changes the active account if retrieval fails.
+
 ### Does it switch accounts automatically?
 
 You choose and confirm every account. The app then completes the Codex Desktop handoff automatically. It does not rotate accounts in the background or switch based on usage thresholds.

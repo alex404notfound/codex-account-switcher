@@ -227,6 +227,121 @@ open class AccountController {
         }
     }
 
+    /// The shared browser always reads the active Codex home, never a saved login's
+    /// isolated profile home. Opening the browser is the explicit local-sharing action.
+    public func listSharedLocalChats(archived: Bool, accountID: UUID) async throws -> [LocalChat] {
+        guard let chatClient = codex as? any LocalChatClient else { throw LocalChatError.unavailable }
+        guard !isMutating, activeIdentityConfirmed, activeAccountID == accountID else {
+            throw LocalChatError.accountChanged
+        }
+        let chats = try await chatClient.listLocalChats(profileHome: await store.activeCodexHome(), archived: archived)
+        guard !isMutating, activeIdentityConfirmed, activeAccountID == accountID else {
+            throw LocalChatError.accountChanged
+        }
+        return chats
+    }
+
+    #if os(macOS)
+    public func listCachedCloudChats(accountID: UUID) async throws -> [CachedCloudChat] {
+        guard !isMutating, activeIdentityConfirmed, activeAccountID == accountID else {
+            throw LocalChatError.accountChanged
+        }
+        let chats = try await store.cachedCloudChats()
+        guard !isMutating, activeIdentityConfirmed, activeAccountID == accountID else {
+            throw LocalChatError.accountChanged
+        }
+        return chats
+    }
+
+    public func listSharedChatCopies() async throws -> [SharedChatCopy] {
+        try await store.listSharedChatCopies()
+    }
+
+    public func readSharedChatCopy(id: UUID) async throws -> String {
+        try await store.readSharedChatCopy(id: id)
+    }
+
+    /// Fetch the selected original with its own saved login, leaving the active
+    /// login and cloud conversation completely unchanged.
+    public func continueCloudChat(source: CachedCloudChat, accountID: UUID,
+                                  exporter: any CloudChatContentReading = CloudChatExportClient()) async throws -> SharedChatCopy {
+        guard let client = codex as? any NativeSharedChatImporting else { throw LocalChatError.unavailable }
+        guard !isMutating, !isAddingAccount, activeIdentityConfirmed, activeAccountID == accountID else {
+            throw LocalChatError.accountChanged
+        }
+        isMutating = true
+        await cancelUsageRefresh()
+        defer { isMutating = false; refreshWeeklyUsage() }
+        try await syncActiveIdentity()
+        guard activeIdentityConfirmed, activeAccountID == accountID else {
+            throw LocalChatError.accountChanged
+        }
+        // Subsequent selections continue the same native copy; don't overwrite
+        // its newer messages or repeatedly retrieve cloud history.
+        let copy: SharedChatCopy
+        if let existing = try await store.existingAutomaticCopy(source: source) {
+            copy = existing
+        } else {
+            var credential = try await store.cloudExportCredential(source: source)
+            let conversation: ImportedCloudConversation
+            do {
+                conversation = try await exporter.fetch(source: source, credential: credential)
+            } catch CloudChatExportError.authenticationRequired {
+                guard let refresher = codex as? any CloudChatCredentialRefreshing else {
+                    throw CloudChatExportError.authenticationRequired
+                }
+                do { try await refresher.refreshCloudChatCredential(profileHome: credential.profileHome) }
+                catch { throw CloudChatExportError.authenticationRequired }
+                credential = try await store.cloudExportCredential(source: source)
+                conversation = try await exporter.fetch(source: source, credential: credential)
+            }
+            try Task.checkCancellation()
+            try await syncActiveIdentity()
+            guard activeIdentityConfirmed, activeAccountID == accountID else {
+                throw LocalChatError.accountChanged
+            }
+            copy = try await store.saveImportedCloudChat(source: source, conversation: conversation)
+        }
+        if copy.nativeThreadID != nil { return copy }
+        return try await registerNativeSharedCopy(id: copy.id, client: client)
+    }
+
+    public func publishNativeSharedChat(id: UUID, accountID: UUID) async throws -> SharedChatCopy {
+        guard let client = codex as? any NativeSharedChatImporting else { throw LocalChatError.unavailable }
+        guard !isMutating, !isAddingAccount, activeIdentityConfirmed, activeAccountID == accountID else {
+            throw LocalChatError.accountChanged
+        }
+        isMutating = true
+        await cancelUsageRefresh()
+        defer { isMutating = false; refreshWeeklyUsage() }
+        try await syncActiveIdentity()
+        guard activeIdentityConfirmed, activeAccountID == accountID else { throw LocalChatError.accountChanged }
+        return try await registerNativeSharedCopy(id: id, client: client)
+    }
+
+    private func registerNativeSharedCopy(id: UUID, client: any NativeSharedChatImporting) async throws -> SharedChatCopy {
+        let imported = try await store.prepareNativeSharedChat(id: id)
+        let project = try await client.registerNativeSharedChat(profileHome: await store.activeCodexHome(), imported: imported)
+        return try await store.commitNativeSharedChat(id: id, projectID: project)
+    }
+
+    #endif
+
+    /// An explicit fork is different from a switch: the original conversation remains
+    /// unchanged and the active account receives a native local continuation.
+    public func forkSharedLocalChat(_ threadID: UUID, accountID: UUID) async throws -> UUID {
+        guard let chatClient = codex as? any LocalChatClient else { throw LocalChatError.unavailable }
+        guard !isMutating, !isAddingAccount, activeIdentityConfirmed, activeAccountID == accountID else {
+            throw LocalChatError.accountChanged
+        }
+        isMutating = true
+        await cancelUsageRefresh()
+        defer { isMutating = false; refreshWeeklyUsage() }
+        try await syncActiveIdentity()
+        guard activeIdentityConfirmed, activeAccountID == accountID else { throw LocalChatError.accountChanged }
+        return try await chatClient.forkLocalChat(profileHome: await store.activeCodexHome(), threadID: threadID)
+    }
+
     public func addAccount() {
         guard !isMutating, !isAddingAccount else { return }
         visibleError = nil

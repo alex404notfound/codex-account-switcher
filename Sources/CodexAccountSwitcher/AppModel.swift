@@ -69,6 +69,16 @@ final class AppModel: AccountController, @MainActor ObservableObject {
 
     func openLoginItemsSettings() { SMAppService.openSystemSettingsLoginItems() }
 
+    func openSharedChatInDesktop(_ url: URL) async throws {
+        guard let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.openai.codex") else {
+            throw LocalChatError.unavailable
+        }
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = true
+        _ = try await NSWorkspace.shared.open([url], withApplicationAt: appURL, configuration: configuration)
+        NSApp.keyWindow?.close()
+    }
+
     func revealResetExpiryLog() {
         if FileManager.default.fileExists(atPath: resetExpiryLogURL.path) {
             NSWorkspace.shared.activateFileViewerSelecting([resetExpiryLogURL])

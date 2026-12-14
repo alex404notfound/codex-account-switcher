@@ -4,6 +4,149 @@ import Testing
 @testable import CodexAccountSwitcher
 
 struct CodexClientTests {
+    @Test func registersOneSharedNativeThreadInASeparateLocalProject() async throws {
+        let fixture = try ScriptFixture(body: #"""
+        while IFS= read -r line; do
+          printf '%s\n' "$line" >> "$CODEX_HOME/requests.jsonl"
+          case "$line" in
+            *initialized*) ;;
+            *initialize*) printf '%s\n' '{"id":0,"result":{}}' ;;
+            *thread*name*set*) printf '%s\n' '{"id":2,"result":{}}' ;;
+            *project*create*) printf '{"id":3,"result":{"project":{"id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","metadata":{},"roots":[{"path":"%s"}]}}}\n' "$CODEX_HOME" ;;
+            *thread*metadata*update*) printf '%s\n' '{"id":4,"result":{}}' ;;
+            *thread*list*) printf '%s\n' '{"id":5,"result":{"data":[{"id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}]}}' ;;
+            *thread*read*) printf '{"id":1,"result":{"thread":{"id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","path":"%s/sessions/shared.jsonl","updatedAt":100}}}\n' "$CODEX_HOME" ;;
+          esac
+        done
+        """#)
+        defer { fixture.remove() }
+        try FileManager.default.createDirectory(at: fixture.root.appending(path: "sessions"), withIntermediateDirectories: true)
+        let client = CodexClient(locator: .init(explicitURL: fixture.executable), requestTimeout: .seconds(2))
+        let imported = NativeSharedChatImport(threadID: UUID(uuidString: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")!,
+            title: "Review modification plan (local copy)", cwd: fixture.root,
+            projectName: "KiCad (local shared)", projectKey: "switcher-local-test")
+        #expect(try await client.registerNativeSharedChat(profileHome: fixture.root, imported: imported)
+            == "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")
+        let lines = try String(contentsOf: fixture.root.appending(path: "requests.jsonl"), encoding: .utf8)
+            .split(separator: "\n")
+        let requests = try lines.map { try JSONSerialization.jsonObject(with: Data($0.utf8)) as! [String: Any] }
+        #expect(requests.compactMap { $0["method"] as? String } == [
+            "initialize", "initialized", "thread/read", "thread/name/set", "project/create", "thread/metadata/update", "thread/list"
+        ])
+        let params = try #require(requests.last?["params"] as? [String: Any])
+        #expect(params["currentAccountOnly"] as? Bool == true)
+        #expect(params["includedThreadIds"] as? [String] == ["aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"])
+    }
+
+    @Test func registrationRejectsAProjectWithCloudBackingBeforeAssigning() async throws {
+        let fixture = try ScriptFixture(body: #"""
+        while IFS= read -r line; do
+          case "$line" in
+            *initialized*) ;;
+            *initialize*) printf '%s\n' '{"id":0,"result":{}}' ;;
+            *thread*name*set*) printf '%s\n' '{"id":2,"result":{}}' ;;
+            *project*create*) printf '%s\n' '{"id":3,"result":{"project":{"id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","metadata":{"codex.chatGptBacking":"cloud"}}}}' ;;
+            *thread*metadata*update*) touch "$CODEX_HOME/unexpected-assignment" ;;
+            *thread*read*) printf '{"id":1,"result":{"thread":{"id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","path":"%s/sessions/shared.jsonl","updatedAt":100}}}\n' "$CODEX_HOME" ;;
+          esac
+        done
+        """#)
+        defer { fixture.remove() }
+        try FileManager.default.createDirectory(at: fixture.root.appending(path: "sessions"), withIntermediateDirectories: true)
+        let client = CodexClient(locator: .init(explicitURL: fixture.executable), requestTimeout: .seconds(2))
+        let imported = NativeSharedChatImport(threadID: UUID(uuidString: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")!,
+            title: "Selected chat", cwd: fixture.root, projectName: "Local project", projectKey: "local-test")
+        await #expect(throws: SharedChatCopyError.unsafeProject) {
+            try await client.registerNativeSharedChat(profileHome: fixture.root, imported: imported)
+        }
+        #expect(!FileManager.default.fileExists(atPath: fixture.root.appending(path: "unexpected-assignment").path))
+    }
+
+    @Test func localChatLibraryCombinesAccountsAndPaginatesWithoutCloudRequests() async throws {
+        let fixture = try ScriptFixture(body: #"""
+        while IFS= read -r line; do
+          printf '%s\n' "$line" >> "$CODEX_HOME/requests.jsonl"
+          case "$line" in
+            *initialized*) ;;
+            *initialize*) printf '%s\n' '{"id":0,"result":{}}' ;;
+            *thread*list*)
+              case "$line" in
+                *'"currentAccountOnly":true'*)
+                  printf '{"id":1,"result":{"data":[{"id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","path":"%s/sessions/a.jsonl","name":"Account A chat","preview":"ignored","cwd":"/project/a","updatedAt":100}],"nextCursor":null}}\n' "$CODEX_HOME" ;;
+                *'"cursor":"next"'*)
+                  printf '{"id":3,"result":{"data":[{"id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","path":"%s/sessions/b.jsonl","preview":"Account B chat","cwd":"/project/b","updatedAt":200}],"nextCursor":null}}\n' "$CODEX_HOME" ;;
+                *'"currentAccountOnly":false'*)
+                  printf '{"id":2,"result":{"data":[{"id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","path":"%s/sessions/a.jsonl","name":"Account A chat","preview":"ignored","cwd":"/project/a","updatedAt":100},{"id":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","path":"/outside/home/remote.jsonl","updatedAt":300},{"id":"dddddddd-dddd-4ddd-8ddd-dddddddddddd","path":"%s/sessions/child.jsonl","updatedAt":300,"parentThreadId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}],"nextCursor":"next"}}\n' "$CODEX_HOME" "$CODEX_HOME" ;;
+              esac ;;
+          esac
+        done
+        """#)
+        defer { fixture.remove() }
+        try FileManager.default.createDirectory(at: fixture.root.appending(path: "sessions"), withIntermediateDirectories: true)
+        let client = CodexClient(locator: .init(explicitURL: fixture.executable), requestTimeout: .seconds(2))
+        let chats = try await client.listLocalChats(profileHome: fixture.root, archived: false)
+        #expect(chats.map(\.title) == ["Account B chat", "Account A chat"])
+        #expect(chats.map(\.canResumeOriginal) == [false, true])
+        #expect(chats[0].desktopURL.absoluteString == "codex://threads/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")
+        let lines = try String(contentsOf: fixture.root.appending(path: "requests.jsonl"), encoding: .utf8)
+            .split(separator: "\n")
+        let requests = try lines.map { try JSONSerialization.jsonObject(with: Data($0.utf8)) as! [String: Any] }
+        #expect(requests.compactMap { $0["method"] as? String } == ["initialize", "initialized", "thread/list", "thread/list", "thread/list"])
+        let lists = requests.filter { $0["method"] as? String == "thread/list" }
+        #expect(lists.allSatisfy { ($0["params"] as? [String: Any])?["archived"] as? Bool == false })
+    }
+
+    @Test func localChatForkCreatesNewThreadWithoutMutatingOriginalOrStartingATurn() async throws {
+        let fixture = try ScriptFixture(body: #"""
+        while IFS= read -r line; do
+          printf '%s\n' "$line" >> "$CODEX_HOME/requests.jsonl"
+          case "$line" in
+            *initialized*) ;;
+            *initialize*) printf '%s\n' '{"id":0,"result":{}}' ;;
+            *thread*fork*)
+              printf '{"id":2,"result":{"thread":{"id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","path":"%s/sessions/fork.jsonl","updatedAt":200}}}\n' "$CODEX_HOME" ;;
+            *thread*read*)
+              printf '{"id":1,"result":{"thread":{"id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","path":"%s/sessions/original.jsonl","updatedAt":100}}}\n' "$CODEX_HOME" ;;
+          esac
+        done
+        """#)
+        defer { fixture.remove() }
+        let sessions = fixture.root.appending(path: "sessions")
+        try FileManager.default.createDirectory(at: sessions, withIntermediateDirectories: true)
+        let original = sessions.appending(path: "original.jsonl")
+        let content = Data("original owner and history".utf8)
+        try content.write(to: original)
+        let client = CodexClient(locator: .init(explicitURL: fixture.executable), requestTimeout: .seconds(2))
+        let originalID = UUID(uuidString: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")!
+        let forkID = try await client.forkLocalChat(profileHome: fixture.root, threadID: originalID)
+        #expect(forkID == UUID(uuidString: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"))
+        #expect(try Data(contentsOf: original) == content)
+        let lines = try String(contentsOf: fixture.root.appending(path: "requests.jsonl"), encoding: .utf8)
+            .split(separator: "\n")
+        let requests = try lines.map { try JSONSerialization.jsonObject(with: Data($0.utf8)) as! [String: Any] }
+        #expect(requests.compactMap { $0["method"] as? String } == ["initialize", "initialized", "thread/read", "thread/fork"])
+        #expect((requests.last?["params"] as? [String: Any])?["excludeTurns"] as? Bool == true)
+    }
+
+    @Test func localChatForkRefusesAThreadOutsideTheActiveHome() async throws {
+        let fixture = try ScriptFixture(body: #"""
+        while IFS= read -r line; do
+          case "$line" in
+            *initialized*) ;;
+            *initialize*) printf '%s\n' '{"id":0,"result":{}}' ;;
+            *thread*fork*) touch "$CODEX_HOME/unexpected-fork" ;;
+            *thread*read*) printf '%s\n' '{"id":1,"result":{"thread":{"id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","path":"/remote/folder/thread.jsonl","updatedAt":100}}}' ;;
+          esac
+        done
+        """#)
+        defer { fixture.remove() }
+        let client = CodexClient(locator: .init(explicitURL: fixture.executable), requestTimeout: .seconds(2))
+        await #expect(throws: LocalChatError.notLocal) {
+            try await client.forkLocalChat(profileHome: fixture.root, threadID: UUID(uuidString: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")!)
+        }
+        #expect(!FileManager.default.fileExists(atPath: fixture.root.appending(path: "unexpected-fork").path))
+    }
+
     @Test func fillsMissingWorkspaceIDFromTheSameProfileCredential() async throws {
         let fixture = try ScriptFixture(body: #"""
         while IFS= read -r line; do

@@ -33,6 +33,10 @@ struct MenuBarPopover: View {
                     SettingsView(model: model, updater: updater) {
                         page = .accounts
                     }
+                case let .sharedLocalChats(account):
+                    SharedLocalChatsView(model: model, account: account) {
+                        page = .accounts
+                    }
                 case let .confirmSwitch(account):
                     SwitchConfirmationPage(
                         model: model,
@@ -100,6 +104,32 @@ struct MenuBarPopover: View {
                 }
                 // Ignore the initial zero-height probe and the previous page's height.
                 .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let active = model.accounts.first(where: { $0.id == model.activeAccountID }),
+               model.activeIdentityConfirmed, model.accounts.count >= 2 {
+                Divider()
+                Button {
+                    page = .sharedLocalChats(active)
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "bubble.left.and.bubble.right")
+                        Text(model.text("shared_local_chats"))
+                            .font(.system(size: 12, weight: .medium))
+                        Spacer()
+                        Text(model.text("local_only"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Image(systemName: "chevron.right")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 10)
+                    .padding(.horizontal, 12)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(model.isMutating || model.isAddingAccount || updater.isInstalling)
             }
 
             Divider()
@@ -185,6 +215,7 @@ private enum PopoverPage {
     case accounts
     case manageAccounts
     case settings
+    case sharedLocalChats(AccountProfile)
     case confirmSwitch(AccountProfile)
 }
 

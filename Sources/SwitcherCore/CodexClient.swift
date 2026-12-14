@@ -238,7 +238,7 @@ private actor JSONRPCSession {
         }
     }
 
-    public func initialize(timeout: Duration, clientVersion: String) async throws {
+    public func initialize(timeout: Duration, clientVersion: String, experimentalAPI: Bool = false) async throws {
         try send([
             "method": "initialize",
             "id": 0,
@@ -248,6 +248,7 @@ private actor JSONRPCSession {
                     "title": "Codex Account Switcher",
                     "version": clientVersion,
                 ],
+                "capabilities": ["experimentalApi": experimentalAPI],
             ],
         ])
         _ = try await response(id: 0, timeout: timeout)
@@ -477,7 +478,7 @@ public protocol AccountClient: CodexIdentityReading {
     func login(profileHome: URL) async throws -> AccountIdentity
 }
 
-public struct CodexClient: AccountClient {
+public struct CodexClient: AccountClient, LocalChatClient {
     public let locator: CodexExecutableLocator
     public let requestTimeout: Duration
     public let clientVersion: String
@@ -512,6 +513,110 @@ public struct CodexClient: AccountClient {
             )
         }
         return try parseIdentity(result, profileHome: profileHome)
+    }
+
+    /// Both passes query the same local CODEX_HOME. The scoped pass identifies threads
+    /// the active account can open normally; the unscoped pass supplies the shared library.
+    /// No conversation content, account credentials or cloud history are copied.
+    public func listLocalChats(profileHome: URL, archived: Bool = false) async throws -> [LocalChat] {
+        try await withSession(profileHome: profileHome) { session in
+            var nextID = 1
+            func list(currentAccountOnly: Bool) async throws -> [LocalChat] {
+                var cursor: String?
+                var seenCursors = Set<String>()
+                var seenThreads = Set<UUID>()
+                var chats: [LocalChat] = []
+                repeat {
+                    try Task.checkCancellation()
+                    let result = try await session.request(
+                        method: "thread/list", id: nextID,
+                        params: [
+                            "currentAccountOnly": currentAccountOnly,
+                            "archived": archived,
+                            "limit": 100,
+                            "modelProviders": [],
+                            "sourceKinds": ["cli", "vscode", "appServer", "unknown"],
+                            "sortKey": "updated_at",
+                            "cursor": cursor.map { $0 as Any } ?? NSNull(),
+                        ],
+                        timeout: requestTimeout
+                    )
+                    nextID += 1
+                    guard case let .array(rows) = result["data"] else {
+                        throw CodexClientError.malformedResponse
+                    }
+                    for row in rows {
+                        guard let chat = try Self.localChat(row, home: profileHome),
+                              seenThreads.insert(chat.id).inserted else { continue }
+                        chats.append(chat)
+                    }
+                    switch result["nextCursor"] {
+                    case .none, .null: cursor = nil
+                    case let .string(value) where !value.isEmpty:
+                        guard seenCursors.insert(value).inserted, seenCursors.count < 1_000 else {
+                            throw LocalChatError.invalidPagination
+                        }
+                        cursor = value
+                    default: throw CodexClientError.malformedResponse
+                    }
+                } while cursor != nil
+                return chats
+            }
+            let visible = Set(try await list(currentAccountOnly: true).map(\.id))
+            let shared = try await list(currentAccountOnly: false)
+            return shared.map { chat in
+                LocalChat(id: chat.id, title: chat.title, cwd: chat.cwd, updatedAt: chat.updatedAt,
+                          canResumeOriginal: visible.contains(chat.id))
+            }.sorted { $0.updatedAt > $1.updatedAt }
+        }
+    }
+
+    /// Let Codex itself create a new, local continuation under the selected account.
+    /// Never change the original thread's creator, history or ownership metadata.
+    public func forkLocalChat(profileHome: URL, threadID: UUID) async throws -> UUID {
+        try await withSession(profileHome: profileHome) { session in
+            let source = try await session.request(
+                method: "thread/read", id: 1,
+                params: ["threadId": threadID.uuidString.lowercased(), "includeTurns": false],
+                timeout: requestTimeout
+            )
+            guard let row = source["thread"], let chat = try Self.localChat(row, home: profileHome),
+                  chat.id == threadID else { throw LocalChatError.notLocal }
+            let result = try await session.request(
+                method: "thread/fork", id: 2,
+                params: ["threadId": threadID.uuidString.lowercased(), "excludeTurns": true],
+                timeout: requestTimeout
+            )
+            guard let row = result["thread"], let fork = try Self.localChat(row, home: profileHome),
+                  fork.id != threadID else { throw CodexClientError.malformedResponse }
+            return fork.id
+        }
+    }
+
+    private static func localChat(_ row: JSONValue, home: URL) throws -> LocalChat? {
+        // The local app server returns only saved rollouts here. Additionally reject
+        // ephemeral, remote and out-of-home paths rather than opening external threads.
+        guard row["ephemeral"]?.boolValue != true,
+              let path = row["path"]?.stringValue, !path.isEmpty else { return nil }
+        let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+        let directories = ["sessions", "archived_sessions"].map {
+            home.appendingPathComponent($0, isDirectory: true).resolvingSymlinksInPath().standardizedFileURL.path
+        }
+        guard directories.contains(where: { resolved.hasPrefix($0 + "/") }) else { return nil }
+        // A child agent is not an independently resumable chat.
+        switch row["parentThreadId"] {
+        case .none, .null: break
+        default: return nil
+        }
+        guard let rawID = row["id"]?.stringValue, let id = UUID(uuidString: rawID),
+              let updated = row["updatedAt"]?.doubleValue, updated.isFinite else {
+            throw CodexClientError.malformedResponse
+        }
+        let name = row["name"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let preview = row["preview"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return LocalChat(id: id, title: [name, preview].compactMap { $0 }.first(where: { !$0.isEmpty }) ?? "",
+                         cwd: row["cwd"]?.stringValue ?? "", updatedAt: Date(timeIntervalSince1970: updated),
+                         canResumeOriginal: false)
     }
 
     public func readWeeklyUsage(profileHome: URL) async throws -> WeeklyUsage {
@@ -606,6 +711,7 @@ public struct CodexClient: AccountClient {
 
     private func withSession<T: Sendable>(
         profileHome: URL,
+        experimentalAPI: Bool = false,
         operation: (JSONRPCSession) async throws -> T
     ) async throws -> T {
         let launch = try locator.launchConfiguration()
@@ -613,7 +719,7 @@ public struct CodexClient: AccountClient {
         return try await withTaskCancellationHandler {
             do {
                 try Task.checkCancellation()
-                try await session.initialize(timeout: requestTimeout, clientVersion: clientVersion)
+                try await session.initialize(timeout: requestTimeout, clientVersion: clientVersion, experimentalAPI: experimentalAPI)
                 let result = try await operation(session)
                 await session.stop()
                 try Task.checkCancellation()
@@ -673,3 +779,59 @@ public struct CodexClient: AccountClient {
         )
     }
 }
+
+#if os(macOS)
+extension CodexClient: CloudChatCredentialRefreshing {
+    public func refreshCloudChatCredential(profileHome: URL) async throws {
+        // Let Codex's native file-backed login refresh its own credential; do not
+        // implement a token exchange in the switcher.
+        _ = try await withSession(profileHome: profileHome) { session in
+            try await session.request(method: "account/read", id: 1,
+                params: ["refreshToken": true], timeout: requestTimeout)
+        }
+    }
+}
+
+extension CodexClient: NativeSharedChatImporting {
+    public func registerNativeSharedChat(profileHome: URL, imported: NativeSharedChatImport) async throws -> String {
+        try await withSession(profileHome: profileHome, experimentalAPI: true) { session in
+            let id = imported.threadID.uuidString.lowercased()
+            // Reading the new rollout through the native engine indexes it. No model turn is started.
+            let source = try await session.request(method: "thread/read", id: 1,
+                params: ["threadId": id, "includeTurns": true], timeout: requestTimeout)
+            guard let row = source["thread"], let local = try Self.localChat(row, home: profileHome),
+                  local.id == imported.threadID else { throw LocalChatError.notLocal }
+            _ = try await session.request(method: "thread/name/set", id: 2,
+                params: ["threadId": id, "name": String(imported.title.prefix(200))], timeout: requestTimeout)
+            // Create or reuse our distinct local project. Never join the cloud-backed project.
+            let projectResult = try await session.request(method: "project/create", id: 3, params: [
+                "name": imported.projectName, "roots": [["path": imported.cwd.path]],
+                "idempotencyKey": imported.projectKey,
+            ], timeout: requestTimeout)
+            guard let project = projectResult["project"],
+                  let projectID = project["id"]?.stringValue, UUID(uuidString: projectID) != nil,
+                  let metadata = project["metadata"]?.objectValue,
+                  !metadata.keys.contains(where: { $0.lowercased().contains("chatgptbacking") }),
+                  case let .array(roots) = project["roots"], roots.count == 1,
+                  let root = roots.first?["path"]?.stringValue,
+                  URL(fileURLWithPath: root).resolvingSymlinksInPath().path
+                    == imported.cwd.resolvingSymlinksInPath().path else {
+                throw SharedChatCopyError.unsafeProject
+            }
+            _ = try await session.request(method: "thread/metadata/update", id: 4,
+                params: ["threadId": id, "projectId": projectID], timeout: requestTimeout)
+            let list = try await session.request(method: "thread/list", id: 5, params: [
+                "currentAccountOnly": true, "useStateDbOnly": true, "projectId": projectID,
+                "includedThreadIds": [id], "modelProviders": [],
+                "sourceKinds": ["cli", "vscode", "appServer", "unknown"],
+            ], timeout: requestTimeout)
+            guard case let .array(rows) = list["data"],
+                  rows.contains(where: { $0["id"]?.stringValue == id }) else {
+                throw SharedChatCopyError.nativeNotVisible
+            }
+            return projectID
+        }
+    }
+}
+
+#endif

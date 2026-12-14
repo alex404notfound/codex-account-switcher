@@ -80,6 +80,31 @@ public struct CredentialIdentity: CodexIdentityReading {
         }
     }
 
+    #if os(macOS)
+    /// The token actually sent to the first-party export endpoint must itself
+    /// identify the selected owner. Do not substitute a different login or trust
+    /// an ID-token-only fallback for a bearer credential.
+    static func cloudExportCredential(_ data: Data, hostID: String, profileHome: URL) throws -> CloudChatExportCredential {
+        do {
+            let credential = try JSONDecoder().decode(RendererCredential.self, from: data)
+            guard let tokens = credential.tokens, let accessToken = tokens.access_token,
+                  !accessToken.isEmpty else { throw CloudChatExportError.authenticationRequired }
+            let claims = try decodeToken(accessToken, as: RendererClaims.self)
+            let identifiers = try rendererIdentifiers(claims)
+            guard let accountID = identifiers.accountID, let userID = identifiers.userID,
+                  tokens.account_id == nil || tokens.account_id == accountID,
+                  hostID == "chatgpt:\(accountID):\(userID)",
+                  claims.auth?.is_fedramp != true else { throw CloudChatExportError.accessDenied }
+            return CloudChatExportCredential(accessToken: accessToken, accountID: accountID,
+                hostID: hostID, profileHome: profileHome)
+        } catch let error as CloudChatExportError {
+            throw error
+        } catch {
+            throw CloudChatExportError.authenticationRequired
+        }
+    }
+    #endif
+
     private static func rendererIdentifier(_ value: String?) throws -> String? {
         guard let value else { return nil }
         guard !value.isEmpty, value == value.trimmingCharacters(in: .whitespacesAndNewlines) else {
@@ -146,5 +171,6 @@ public struct CredentialIdentity: CodexIdentityReading {
         let account_id: String?
         let user_id: String?
         let chatgpt_user_id: String?
+        let is_fedramp: Bool?
     }
 }

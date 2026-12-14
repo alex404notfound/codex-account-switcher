@@ -2,6 +2,9 @@ import Foundation
 #if canImport(Darwin)
 import Darwin
 #endif
+#if os(macOS)
+import CryptoKit
+#endif
 #if os(Windows)
 import SwitcherPlatform
 #endif
@@ -133,6 +136,208 @@ public actor AccountStore: AccountStoring {
         guard fileManager.fileExists(atPath: settingsURL.path) else { return .default }
         return try Self.decoder.decode(AppSettings.self, from: readChecked(settingsURL))
     }
+
+    #if os(macOS)
+    /// Read only Desktop's cached discovery metadata for verified saved principals.
+    /// The active credential is authoritative for the currently selected profile.
+    public func cachedCloudChats() throws -> [CachedCloudChat] {
+        let registry = try loadRegistry()
+        var owners: [CachedCloudChatCatalog.Owner] = []
+        var seen = Set<String>()
+        for profile in registry.accounts {
+            let home = profile.id == registry.activeAccountID ? activeHomeURL : profileHome(id: profile.id)
+            let url = home.appending(path: "auth.json")
+            guard let data = try? readChecked(url),
+                  let identity = try? CredentialIdentity.decode(data),
+                  identity.matches(profile),
+                  let principal = try? CredentialIdentity.rendererAccountPrincipal(data) else { continue }
+            let owner = CachedCloudChatCatalog.Owner(profile: profile, principal: principal)
+            if seen.insert(owner.hostID).inserted { owners.append(owner) }
+        }
+        return try CachedCloudChatCatalog.read(home: activeHomeURL, owners: owners)
+    }
+
+    private var sharedChatsURL: URL { baseURL.appending(path: "shared-local-chats", directoryHint: .isDirectory) }
+
+    public func cloudExportCredential(source: CachedCloudChat) throws -> CloudChatExportCredential {
+        let registry = try loadRegistry()
+        guard let profile = registry.accounts.first(where: { $0.id == source.ownerAccountID }),
+              try cachedCloudChats().contains(where: {
+                  $0.id == source.id && $0.ownerAccountID == source.ownerAccountID
+              }) else { throw CloudChatExportError.accessDenied }
+        let home = profile.id == registry.activeAccountID ? activeHomeURL : profileHome(id: profile.id)
+        let data = try readChecked(home.appending(path: "auth.json"))
+        guard let identity = try CredentialIdentity.decode(data), identity.matches(profile) else {
+            throw CloudChatExportError.accessDenied
+        }
+        return try CredentialIdentity.cloudExportCredential(data, hostID: source.hostID, profileHome: home)
+    }
+
+    public func existingAutomaticCopy(source: CachedCloudChat) throws -> SharedChatCopy? {
+        try listSharedChatCopies().first {
+            $0.sourceThreadID == source.threadID && $0.sourceAccountID == source.ownerAccountID
+                && $0.structuredHistory == true
+        }
+    }
+
+    public func saveImportedCloudChat(source: CachedCloudChat, conversation: ImportedCloudConversation) throws -> SharedChatCopy {
+        // Recheck the original owner after the asynchronous read. The active
+        // account is intentionally not required to be the source account.
+        _ = try cloudExportCredential(source: source)
+        guard conversation.threadID == source.threadID,
+              conversation.messages.contains(where: { $0.role == .user }),
+              conversation.messages.contains(where: { $0.role == .assistant }) else {
+            throw CloudChatExportError.invalidResponse
+        }
+        if let existing = try existingAutomaticCopy(source: source) { return existing }
+        return try persistSharedChatCopy(source: source, markdown: conversation.textPreview, messages: conversation.messages)
+    }
+
+    public func saveSharedChatCopy(source: CachedCloudChat, markdown: String) throws -> SharedChatCopy {
+        let registry = try loadRegistry()
+        guard registry.activeAccountID == source.ownerAccountID,
+              try cachedCloudChats().contains(where: {
+                  $0.id == source.id && $0.ownerAccountID == source.ownerAccountID
+              }) else { throw SharedChatCopyError.notSelected }
+        return try persistSharedChatCopy(source: source, markdown: markdown, messages: nil)
+    }
+
+    private func persistSharedChatCopy(source: CachedCloudChat, markdown: String, messages: [ImportedChatMessage]?) throws -> SharedChatCopy {
+        guard !markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw SharedChatCopyError.empty }
+        let bytes = Data(markdown.utf8)
+        guard bytes.count <= 16 * 1024 * 1024 else { throw SharedChatCopyError.tooLarge }
+        try prepareDirectories()
+        let root = sharedChatsURL
+        try fileManager.createDirectory(at: root, withIntermediateDirectories: true)
+        guard try root.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else {
+            throw SharedChatCopyError.invalidCopy
+        }
+        try restrictPermissions(root, directory: true)
+        let copy = SharedChatCopy(id: UUID(), sourceThreadID: source.threadID,
+            sourceAccountID: source.ownerAccountID, title: source.title,
+            projectName: source.projectName, savedAt: Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970)),
+            sourceProjectID: source.projectID, structuredHistory: messages != nil)
+        let directory = root.appending(path: copy.id.uuidString, directoryHint: .isDirectory)
+        try fileManager.createDirectory(at: directory, withIntermediateDirectories: false,
+            attributes: [.posixPermissions: 0o700])
+        do {
+            try secureAtomicWrite(bytes, to: directory.appending(path: "conversation.md"))
+            if let messages {
+                try writeJSON(messages, to: directory.appending(path: "messages.json"))
+            }
+            // The manifest is the commit marker; an incomplete copy is never listed.
+            try writeJSON(copy, to: directory.appending(path: "record.json"))
+            return copy
+        } catch {
+            try? fileManager.removeItem(at: directory)
+            throw error
+        }
+    }
+
+    public func listSharedChatCopies() throws -> [SharedChatCopy] {
+        let root = sharedChatsURL
+        guard fileManager.fileExists(atPath: root.path) else { return [] }
+        guard try root.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else {
+            throw SharedChatCopyError.invalidCopy
+        }
+        let directories = try fileManager.contentsOfDirectory(at: root,
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+        return directories.compactMap { directory in
+            guard let id = UUID(uuidString: directory.lastPathComponent),
+                  let values = try? directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+                  values.isDirectory == true, values.isSymbolicLink != true,
+                  let copy = try? readSharedChatRecord(id: id) else { return nil }
+            return copy
+        }.sorted { $0.savedAt > $1.savedAt }
+    }
+
+    public func readSharedChatCopy(id: UUID) throws -> String {
+        _ = try readSharedChatRecord(id: id)
+        let path = sharedChatsURL.appending(path: id.uuidString).appending(path: "conversation.md")
+        guard try path.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true,
+              let bytes = try? readChecked(path), bytes.count <= 16 * 1024 * 1024,
+              let text = String(data: bytes, encoding: .utf8) else { throw SharedChatCopyError.invalidCopy }
+        return text
+    }
+
+    private func readImportedMessages(_ copy: SharedChatCopy) throws -> [ImportedChatMessage]? {
+        guard copy.structuredHistory == true else { return nil }
+        let path = sharedChatsURL.appending(path: copy.id.uuidString).appending(path: "messages.json")
+        guard try path.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else {
+            throw SharedChatCopyError.invalidCopy
+        }
+        return try Self.decoder.decode([ImportedChatMessage].self, from: readChecked(path))
+    }
+
+    /// Stage only a new generated rollout. The original cloud chat, existing
+    /// histories and their account metadata are never modified.
+    public func prepareNativeSharedChat(id: UUID) throws -> NativeSharedChatImport {
+        let copy = try readSharedChatRecord(id: id)
+        let projectKey = "switcher-local-" + SHA256.hash(data: Data(
+            "\(copy.sourceAccountID.uuidString):\(copy.sourceProjectID ?? copy.projectName ?? "unfiled")".utf8
+        )).map { String(format: "%02x", $0) }.joined()
+        let projectRoot = baseURL.appending(path: "shared-local-projects", directoryHint: .isDirectory)
+        let workspace = projectRoot.appending(path: projectKey, directoryHint: .isDirectory)
+        if fileManager.fileExists(atPath: projectRoot.path) {
+            guard try projectRoot.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else {
+                throw SharedChatCopyError.invalidCopy
+            }
+        }
+        try fileManager.createDirectory(at: workspace, withIntermediateDirectories: true,
+                                        attributes: [.posixPermissions: 0o700])
+        for path in [projectRoot, workspace] {
+            guard try path.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else {
+                throw SharedChatCopyError.invalidCopy
+            }
+            try restrictPermissions(path, directory: true)
+        }
+        let destination = SharedChatNativeRollout.location(home: activeHomeURL, copy: copy)
+        if copy.nativeThreadID == nil {
+            let directory = destination.deletingLastPathComponent()
+            try fileManager.createDirectory(at: directory, withIntermediateDirectories: true,
+                                            attributes: [.posixPermissions: 0o700])
+            guard directory.resolvingSymlinksInPath().path.hasPrefix(activeHomeURL.resolvingSymlinksInPath().path + "/") else {
+                throw SharedChatCopyError.invalidCopy
+            }
+            if fileManager.fileExists(atPath: destination.path) {
+                guard try destination.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true,
+                      SharedChatNativeRollout.isOurImport(try readChecked(destination), id: copy.id) else {
+                    throw SharedChatCopyError.invalidCopy
+                }
+            } else {
+                let bytes = try SharedChatNativeRollout.data(copy: copy, cwd: workspace,
+                    markdown: readSharedChatCopy(id: copy.id), messages: readImportedMessages(copy))
+                try secureAtomicWrite(bytes, to: destination, replaceExisting: false)
+            }
+        }
+        return NativeSharedChatImport(threadID: copy.id, title: copy.title + " (local copy)", cwd: workspace,
+            projectName: (copy.projectName ?? "Shared chats") + " (local shared)", projectKey: projectKey)
+    }
+
+    public func commitNativeSharedChat(id: UUID, projectID: String) throws -> SharedChatCopy {
+        var copy = try readSharedChatRecord(id: id)
+        copy.nativeThreadID = id
+        copy.nativeProjectID = projectID
+        try writeJSON(copy, to: sharedChatsURL.appending(path: id.uuidString).appending(path: "record.json"))
+        return copy
+    }
+
+    private func readSharedChatRecord(id: UUID) throws -> SharedChatCopy {
+        let root = sharedChatsURL
+        let directory = root.appending(path: id.uuidString, directoryHint: .isDirectory)
+        let manifest = directory.appending(path: "record.json")
+        for path in [root, directory, manifest] {
+            guard try path.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else {
+                throw SharedChatCopyError.invalidCopy
+            }
+        }
+        let copy = try Self.decoder.decode(SharedChatCopy.self, from: readChecked(manifest))
+        guard copy.id == id, copy.nativeThreadID == nil || copy.nativeThreadID == id else {
+            throw SharedChatCopyError.invalidCopy
+        }
+        return copy
+    }
+    #endif
 
     public func saveSettings(_ settings: AppSettings) throws {
         try prepareDirectories()
@@ -441,7 +646,7 @@ public actor AccountStore: AccountStoring {
         try fileManager.removeItem(at: path)
     }
 
-    private func secureAtomicWrite(_ bytes: Data, to destination: URL) throws {
+    private func secureAtomicWrite(_ bytes: Data, to destination: URL, replaceExisting: Bool = true) throws {
         #if os(Windows)
         let error = bytes.withUnsafeBytes { buffer in
             switcher_atomic_write(destination.path, buffer.baseAddress, buffer.count)
@@ -480,11 +685,15 @@ public actor AccountStore: AccountStoring {
             throw error
         }
 
-        if Darwin.rename(temporary.path, destination.path) != 0 {
+        let install = replaceExisting
+            ? Darwin.rename(temporary.path, destination.path)
+            : Darwin.link(temporary.path, destination.path)
+        if install != 0 {
             let error = currentPOSIXError()
             try? fileManager.removeItem(at: temporary)
             throw error
         }
+        if !replaceExisting { try? fileManager.removeItem(at: temporary) }
         #endif
     }
 
